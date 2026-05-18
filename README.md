@@ -23,9 +23,12 @@ Requires Node.js ≥ 20.
 git clone https://github.com/zknpr/dtf-governance-bot
 cd dtf-governance-bot
 npm install
-cp .env.example .env       # fill in BOT_TOKEN at minimum
-cp targets.example.json targets.json   # edit to point at your DTF(s)
+mkdir -p logs data                       # PM2 log dir + SQLite dir
+cp .env.example .env                     # fill in BOT_TOKEN at minimum
+cp targets.example.json targets.json     # edit to point at your DTF(s)
 ```
+
+> **PM2 host arch mismatch?** `sqlite3` is a native module. If `pm2 start` fails with a load error from `node_sqlite3.node`, run `npm rebuild sqlite3` on the host once and retry.
 
 ## Configure
 
@@ -75,6 +78,12 @@ npm run pm2:start
 npm run pm2:logs
 npm run pm2:restart
 ```
+
+## Production tips
+
+- **Set `ADMIN_CHAT_ID`.** Telegram delivery failures (kicked from the channel, invalid chat id, API outage) increment the `alertFailures` metric and ping `ADMIN_CHAT_ID` once per failure. Without it, sustained Telegram outages are silent unless you tail logs.
+- **Set `ETHEREUM_RPC` / `BASE_RPC`.** The bundled public-RPC fallback list (36 + 7 endpoints) is a safety net, not a primary. Free public RPCs rate-limit aggressively; a paid or self-hosted endpoint is the production path.
+- **Run `npm run monitor` on the host.** The terminal dashboard reads the SQLite store directly and confirms `last seen block` is advancing — the fastest way to verify the bot is healthy without inspecting logs.
 
 ## How it works
 
