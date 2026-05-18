@@ -28,6 +28,7 @@ const ETHEREUM_FALLBACKS = [
     "https://rpc.beaverbuild.org",
     "https://eth1.lava.build",
     "https://ethereum.rpc.subquery.network/public",
+    "https://ethereumnodelight.app.runonflux.io",
     "https://ethereum-public.nodies.app",
     "https://api.noderpc.xyz/ethereum/mainnet/public",
     "https://0xrpc.io/eth",
