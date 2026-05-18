@@ -37,11 +37,27 @@ class TelegramClient {
 
     async start() {
         // launch() promise resolves only after stop(); fire-and-forget.
-        this.bot.launch();
+        // Attach a catch so transient Telegram errors (e.g. 401 on getMe during
+        // a token rotation, or a network blip during long-poll) don't crash the
+        // process via an unhandled rejection. Errors are logged for ops visibility.
+        const p = this.bot.launch();
+        if (p && typeof p.catch === 'function') {
+            p.catch((err) => {
+                console.error('[telegram] launch/long-poll error:', err && err.message ? err.message : err);
+            });
+        }
     }
 
     stop() {
-        this.bot.stop();
+        // Telegraf throws "Bot is not running!" if stop() is called before a
+        // successful launch (e.g. if the token was rejected during start()).
+        // Swallow that specific case so shutdown always proceeds; rethrow other errors.
+        try {
+            this.bot.stop();
+        } catch (err) {
+            const msg = err && err.message ? err.message : '';
+            if (!/not running/i.test(msg)) throw err;
+        }
     }
 }
 
