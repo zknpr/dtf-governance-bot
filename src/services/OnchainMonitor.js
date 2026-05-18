@@ -208,6 +208,213 @@ function buildPayload({ alert, target, proposal, stateName }) {
     return lines.join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// OnchainMonitor — orchestrates per-target ticks: scan ProposalCreated events,
+// dispatch "new" alerts, persist state, advance last_seen_block. State-change
+// and ending alerts are layered on in Task 11 via _checkTrackedProposals.
+// ---------------------------------------------------------------------------
+class OnchainMonitor {
+    /**
+     * @param {Object} deps
+     * @param {Array}  deps.targets         - Validated governor target list
+     *                                        (each: {name, chain, address, channel, governanceUrl?, startBlock?}).
+     * @param {Object} deps.providerManager - ProviderManager: .get(chain) -> ethers Provider,
+     *                                        .markUnhealthy(chain) rotates to next fallback.
+     * @param {Object} deps.store           - Store: onchain_proposals + last_seen_blocks persistence.
+     * @param {Object} deps.dispatcher      - AlertDispatcher: .send(target, payload) delivers + mirrors.
+     * @param {Function} [deps.contractFactory] - (address, abi, provider) => Contract.
+     *                                            Override is for tests; default constructs ethers.Contract.
+     * @param {Object}   [deps.metrics]     - Optional { increment(name) } counter sink.
+     * @param {Object}   [deps.logger]      - Optional logger (defaults to console).
+     */
+    constructor({ targets, providerManager, store, dispatcher, contractFactory, metrics, logger }) {
+        // Fail fast on misconfiguration — the cron caller should not feed us bad input.
+        if (!Array.isArray(targets)) throw new Error('OnchainMonitor: targets required');
+        this.targets = targets;
+        this.providerManager = providerManager;
+        this.store = store;
+        this.dispatcher = dispatcher;
+        // Lazy require so unit tests that inject a contractFactory never load ethers.
+        const { Contract } = require('ethers');
+        this.contractFactory = contractFactory || ((addr, abi, prov) => new Contract(addr, abi, prov));
+        // No-op metrics if the host app doesn't pass one (keeps tests simple).
+        this.metrics = metrics || { increment() {} };
+        this.logger = logger || console;
+    }
+
+    /**
+     * Run one polling cycle across every configured target.
+     *
+     * Uses Promise.allSettled so a single failing chain/provider/target cannot
+     * starve the rest of the lineup. Per-target errors are surfaced via the
+     * logger but never propagated — the cron caller treats tick() as best-effort.
+     */
+    async tick() {
+        const results = await Promise.allSettled(this.targets.map(t => this._tickTarget(t)));
+        for (const r of results) {
+            if (r.status === 'rejected') {
+                // Log the underlying message so providers (RPC errors) are surfaced
+                // without dumping a full stack into the cron-job feed every minute.
+                this.logger.error('OnchainMonitor: target tick failed:', r.reason && r.reason.message);
+            }
+        }
+    }
+
+    /**
+     * Process a single target: resolve provider, build a contract handle, scan
+     * for new proposals, then (when Task 11 lands) check tracked proposals for
+     * state transitions and ending alerts.
+     *
+     * @param {Object} target - Validated target row.
+     */
+    async _tickTarget(target) {
+        const provider = this.providerManager.get(target.chain);
+        const governor = this.contractFactory(target.address, GOVERNOR_ABI, provider);
+        await this._scanForNewProposals(target, provider, governor);
+        // Soft hook: Task 11 will define _checkTrackedProposals on the prototype.
+        // Until then `typeof` guard keeps this commit a no-op for state alerts.
+        if (typeof this._checkTrackedProposals === 'function') {
+            await this._checkTrackedProposals(target, governor);
+        }
+    }
+
+    /**
+     * Scan the chain for any new ProposalCreated events emitted since the last
+     * successful tick, persist them, and dispatch a "new" alert exactly once.
+     *
+     * Block range strategy:
+     *   - toBlock   = provider.getBlockNumber() (chain head, inclusive).
+     *   - fromBlock = stored last_seen_block (inclusive of next), or
+     *                 target.startBlock - 1 on first-ever run with a configured
+     *                 start, or (toBlock - 1) for a "start from now-ish" default
+     *                 (we still always advance last_seen_block to toBlock at
+     *                 the end so the next tick is a strict forward delta).
+     *
+     * Idempotency: markAlertSent atomically appends 'new' to alerts_sent and
+     * returns false if already present, so re-runs after a crash do not
+     * re-emit the same alert.
+     *
+     * @param {Object} target
+     * @param {Object} provider - ethers-compatible provider with getBlockNumber.
+     * @param {Object} governor - Contract handle exposing queryFilter.
+     */
+    async _scanForNewProposals(target, provider, governor) {
+        const toBlock = await provider.getBlockNumber();
+        let fromBlock = await this.store.getLastSeenBlock(target.chain, target.address);
+        if (fromBlock === null) {
+            // First tick for this governor: prefer explicit startBlock, else
+            // start from "now" minus one so the next call scans only [toBlock, toBlock].
+            if (target.startBlock !== undefined) {
+                fromBlock = target.startBlock - 1;
+            } else {
+                fromBlock = toBlock - 1;
+            }
+        }
+        // Nothing new to scan (chain hasn't advanced or fromBlock raced ahead).
+        if (toBlock <= fromBlock) return;
+
+        // Wrap the RPC call in retry/rotation: providers are flaky and a single
+        // 502 should not skip a block range.
+        const events = await this._withRetry(
+            () => governor.queryFilter('ProposalCreated', fromBlock + 1, toBlock),
+            target.chain,
+            'queryFilter(ProposalCreated)'
+        );
+
+        for (const ev of (events || [])) {
+            // Defensive — events from a fake/mocked source may omit args.
+            const a = ev.args || {};
+            // Governor proposalIds are uint256 — stringify to avoid bigint
+            // serialization issues across the store/dispatcher boundary.
+            const proposalId = String(a.proposalId);
+            const description = String(a.description || '');
+            const title = extractTitle(description);
+
+            // Upsert so we have a row to attach alerts_sent to. last_known_state
+            // is initialized to 0 (Pending); Task 11 refreshes it via .state().
+            await this.store.upsertOnchainProposal({
+                chain: target.chain,
+                governor: target.address,
+                proposal_id: proposalId,
+                description,
+                proposer: String(a.proposer || ''),
+                vote_start: Number(a.voteStart || 0n),
+                vote_end: Number(a.voteEnd || 0n),
+                last_known_state: 0
+            });
+
+            // markAlertSent is atomic (BEGIN IMMEDIATE) and returns true ONLY
+            // on first-write. Dispatch only if we won that race.
+            if (await this.store.markAlertSent(target.chain, target.address, proposalId, 'new')) {
+                const payload = buildPayload({
+                    alert: 'new',
+                    target,
+                    proposal: {
+                        proposal_id: proposalId,
+                        title,
+                        proposer: String(a.proposer || ''),
+                        vote_end: Number(a.voteEnd || 0n),
+                        description
+                    }
+                });
+                try {
+                    await this.dispatcher.send(target, payload);
+                    this.metrics.increment('alertsSent');
+                } catch (err) {
+                    // Dispatch errors are already recorded by the dispatcher's
+                    // own metrics. Log once here so a transient telegram outage
+                    // does not abort the rest of the loop.
+                    this.logger.error(`OnchainMonitor: dispatch failed for ${target.name}#${proposalId}:`, err.message);
+                }
+            }
+        }
+
+        // Always advance even when no events fired — empty ranges should not
+        // be re-scanned on the next tick.
+        await this.store.setLastSeenBlock(target.chain, target.address, toBlock);
+    }
+
+    /**
+     * Retry an RPC operation with exponential backoff (1s → 2s → 4s, capped at 8s).
+     *
+     * Behaviour:
+     *   - Up to 3 attempts total.
+     *   - Non-retryable errors throw immediately on the first encounter.
+     *   - Retryable errors trigger providerManager.markUnhealthy(chain) so the
+     *     next attempt uses a different RPC URL via ChainRotator.
+     *   - If all attempts are exhausted, the last error is re-thrown so the
+     *     caller (tick → allSettled) can isolate it.
+     *
+     * @param {Function} op       - Async thunk performing the RPC call.
+     * @param {string}   chain    - Chain key (e.g. 'ethereum') for provider rotation.
+     * @param {string}   opName   - Human-readable label used in warn logs.
+     */
+    async _withRetry(op, chain, opName) {
+        const maxAttempts = 3;
+        let delay = 1000;
+        let lastErr;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try { return await op(); }
+            catch (err) {
+                lastErr = err;
+                // Bail out on terminal errors (bad ABI, contract revert, etc.) —
+                // retrying these would just spin and mask the real problem.
+                if (!isRetryableError(err)) throw err;
+                this.logger.warn(`OnchainMonitor: ${opName} attempt ${attempt}/${maxAttempts} failed on ${chain}:`, err.message);
+                if (attempt < maxAttempts) {
+                    // Rotate to the next RPC fallback; cooldown is enforced by ProviderManager.
+                    this.providerManager.markUnhealthy(chain);
+                    await new Promise(r => setTimeout(r, delay));
+                    // Exponential backoff with an 8s cap.
+                    delay = Math.min(delay * 2, 8000);
+                }
+            }
+        }
+        // Out of attempts on a retryable error — surface the last failure.
+        throw lastErr;
+    }
+}
+
 module.exports = {
     GOVERNOR_ABI,
     ENDING_ALERTS,
@@ -219,5 +426,6 @@ module.exports = {
     ALERT_LABELS,
     PROPOSAL_STATES,
     STATE_ALERT_IDS,
-    FINAL_STATES
+    FINAL_STATES,
+    OnchainMonitor
 };
