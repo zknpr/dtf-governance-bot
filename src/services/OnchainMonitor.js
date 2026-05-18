@@ -375,6 +375,149 @@ class OnchainMonitor {
     }
 
     /**
+     * Walk the set of currently-active proposals for one target and run the
+     * per-proposal state check. We isolate failures per-proposal so a single
+     * mis-behaving row (e.g. governor returning a revert for a stale id) cannot
+     * starve the rest of the lineup.
+     *
+     * @param {Object} target   - Validated target row (chain/address/etc).
+     * @param {Object} governor - Contract handle exposing state(proposalId).
+     */
+    async _checkTrackedProposals(target, governor) {
+        // listActiveOnchainProposals filters out FINAL_STATES (Canceled/Defeated/
+        // Expired/Executed) so terminal rows we've already alerted on never come
+        // back here.
+        const active = await this.store.listActiveOnchainProposals(target.chain, target.address);
+        for (const row of active) {
+            try { await this._checkOne(target, governor, row); }
+            catch (err) {
+                // Log and continue: one proposal's state() failure must not abort
+                // the rest of the active set.
+                this.logger.error(`OnchainMonitor: state check failed for ${target.name}#${row.proposal_id}:`, err.message);
+            }
+        }
+    }
+
+    /**
+     * Refresh on-chain state for a single proposal row and fire any alerts
+     * triggered by the transition.
+     *
+     * Order of operations:
+     *   1. Call governor.state(proposalId) (wrapped in retry/rotation).
+     *   2. If the state changed since last_known_state:
+     *        a. Persist the new state.
+     *        b. On Pending(0) -> Active(1), fire 'started'.
+     *        c. If the new state is final (Canceled/Defeated/Expired/Executed),
+     *           fire the corresponding named alert (or generic 'ended'), then
+     *           return — we don't want to also emit a time-based ending alert
+     *           on the same iteration.
+     *   3. Otherwise, if we're still Active and vote_end is set, evaluate the
+     *      ENDING_ALERTS thresholds and dispatch each one whose seconds-left
+     *      threshold has been crossed. markAlertSent dedupes so the same
+     *      threshold cannot fire twice across ticks.
+     *
+     * @param {Object} target   - Validated target row.
+     * @param {Object} governor - Contract handle exposing state(proposalId).
+     * @param {Object} row      - Current onchain_proposals DB row.
+     */
+    async _checkOne(target, governor, row) {
+        const proposalId = row.proposal_id;
+        // Number() coerces the Solidity uint8 (BigInt or number) to a JS number
+        // so the comparisons below behave consistently.
+        const currentState = Number(
+            await this._withRetry(
+                () => governor.state(proposalId),
+                target.chain,
+                `state(${proposalId})`
+            )
+        );
+
+        // --- State-transition branch ------------------------------------------
+        if (currentState !== row.last_known_state) {
+            // Persist the new state before firing alerts so an alert-side failure
+            // does not leave the DB stuck at the old value (which would cause us
+            // to re-fire on the next tick).
+            await this.store.updateOnchainState(target.chain, target.address, proposalId, currentState);
+
+            // Specific Pending -> Active transition: voting just opened.
+            if (currentState === 1 && row.last_known_state === 0) {
+                await this._fireAlert(target, row, 'started', { stateName: 'Active' });
+            }
+
+            // Terminal state: emit the named alert (or generic 'ended') and bail
+            // out so we don't ALSO emit a time-based ending alert below.
+            if (FINAL_STATES.has(currentState)) {
+                const named = STATE_ALERT_IDS[currentState];
+                const alertId = named || 'ended';
+                const stateName = PROPOSAL_STATES[currentState] ? PROPOSAL_STATES[currentState].name : 'Ended';
+                await this._fireAlert(target, row, alertId, { stateName });
+                return;
+            }
+        }
+
+        // --- Time-based ending alerts branch ----------------------------------
+        // Only relevant for Active proposals with a known voteEnd. left<=0 means
+        // voting is effectively over (state change will fire on the next tick).
+        if (currentState === 1 && row.vote_end) {
+            const now = Math.floor(Date.now() / 1000);
+            const left = row.vote_end - now;
+            if (left > 0) {
+                // ENDING_ALERTS is ordered 1d -> 1h. We iterate every threshold
+                // whose remaining-seconds budget has been crossed; markAlertSent
+                // dedupes so each id fires at most once per proposal.
+                for (const a of ENDING_ALERTS) {
+                    if (left <= a.sec) {
+                        await this._fireAlert(target, row, a.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Dispatch a single alert with markAlertSent-based deduplication.
+     *
+     * markAlertSent is atomic (BEGIN IMMEDIATE) and returns true ONLY on first
+     * write — so this method is safe to call from multiple code paths in the
+     * same tick; only the first call will actually send.
+     *
+     * Errors thrown by the dispatcher are caught and logged: a transient
+     * Telegram outage must not break the rest of the active-proposal loop.
+     *
+     * @param {Object} target  - Validated target row.
+     * @param {Object} row     - Current onchain_proposals DB row (used for payload).
+     * @param {string} alertId - One of: 'started' | '1d' | '1h' | 'ended' |
+     *                           'succeeded' | 'queued' | 'executed' | 'defeated'.
+     * @param {Object} [extra] - Optional extras forwarded to buildPayload
+     *                           (currently just { stateName }).
+     */
+    async _fireAlert(target, row, alertId, extra = {}) {
+        // Dedupe before we do any work: if the alert was already sent this
+        // returns false and we short-circuit.
+        if (!(await this.store.markAlertSent(target.chain, target.address, row.proposal_id, alertId))) return;
+        const payload = buildPayload({
+            alert: alertId,
+            target,
+            proposal: {
+                proposal_id: row.proposal_id,
+                title: extractTitle(row.description || ''),
+                proposer: row.proposer,
+                vote_end: row.vote_end,
+                description: row.description
+            },
+            stateName: extra.stateName
+        });
+        try {
+            await this.dispatcher.send(target, payload);
+            this.metrics.increment('alertsSent');
+        } catch (err) {
+            // Log + continue. Metrics are already incremented by the dispatcher
+            // for delivery-side failures; we don't double-count here.
+            this.logger.error(`OnchainMonitor: dispatch failed for ${target.name}#${row.proposal_id} ${alertId}:`, err.message);
+        }
+    }
+
+    /**
      * Retry an RPC operation with exponential backoff (1s → 2s → 4s, capped at 8s).
      *
      * Behaviour:

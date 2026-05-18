@@ -179,3 +179,81 @@ test('tick: one target failing does not break the other (Promise.allSettled)', a
     assert.strictEqual(dispatcher.sent[0].target.name, 'A');
     await store.close();
 });
+
+test('state transition Pending → Active fires "started" alert', async () => {
+    const store = await freshStore();
+    const dispatcher = fakeDispatcher();
+    await store.upsertOnchainProposal({
+        chain: 'ethereum', governor: '0xGov', proposal_id: '1',
+        description: 'd', proposer: '0xA', vote_start: 0, vote_end: 9999999999, last_known_state: 0
+    });
+    await store.markAlertSent('ethereum', '0xGov', '1', 'new');
+
+    const provider = fakeProvider(100, []);
+    provider.state = async () => 1;
+
+    const monitor = new OnchainMonitor({
+        targets: [{ name: 'OI', chain: 'ethereum', address: '0xGov', channel: '@c' }],
+        providerManager: fakeProviderManager(provider),
+        store, dispatcher,
+        contractFactory: (addr, abi, prov) => ({ address: addr, state: prov.state, queryFilter: prov.queryFilter })
+    });
+    await monitor.tick();
+
+    const startedAlerts = dispatcher.sent.filter(s => /Voting started/.test(s.payload));
+    assert.strictEqual(startedAlerts.length, 1);
+    const row = await store.getOnchainProposal('ethereum', '0xGov', '1');
+    assert.strictEqual(row.last_known_state, 1);
+    await store.close();
+});
+
+test('ending alert: active proposal with <24h left fires "1d"', async () => {
+    const store = await freshStore();
+    const dispatcher = fakeDispatcher();
+    const now = Math.floor(Date.now() / 1000);
+    await store.upsertOnchainProposal({
+        chain: 'ethereum', governor: '0xGov', proposal_id: '1',
+        description: '', proposer: '', vote_start: 0, vote_end: now + 60000, last_known_state: 1
+    });
+    await store.markAlertSent('ethereum', '0xGov', '1', 'new');
+    await store.markAlertSent('ethereum', '0xGov', '1', 'started');
+
+    const provider = fakeProvider(100, []);
+    provider.state = async () => 1;
+    const monitor = new OnchainMonitor({
+        targets: [{ name: 'OI', chain: 'ethereum', address: '0xGov', channel: '@c' }],
+        providerManager: fakeProviderManager(provider),
+        store, dispatcher,
+        contractFactory: (addr, abi, prov) => ({ address: addr, state: prov.state, queryFilter: prov.queryFilter })
+    });
+    await monitor.tick();
+
+    const oneDay = dispatcher.sent.filter(s => /1 day/.test(s.payload));
+    assert.strictEqual(oneDay.length, 1);
+    await store.close();
+});
+
+test('terminal state Executed fires "executed" alert exactly once', async () => {
+    const store = await freshStore();
+    const dispatcher = fakeDispatcher();
+    await store.upsertOnchainProposal({
+        chain: 'ethereum', governor: '0xGov', proposal_id: '1',
+        description: '', proposer: '', vote_start: 0, vote_end: 0, last_known_state: 1
+    });
+    await store.markAlertSent('ethereum', '0xGov', '1', 'new');
+    await store.markAlertSent('ethereum', '0xGov', '1', 'started');
+
+    const provider = fakeProvider(100, []);
+    provider.state = async () => 7;
+    const monitor = new OnchainMonitor({
+        targets: [{ name: 'OI', chain: 'ethereum', address: '0xGov', channel: '@c' }],
+        providerManager: fakeProviderManager(provider),
+        store, dispatcher,
+        contractFactory: (addr, abi, prov) => ({ address: addr, state: prov.state, queryFilter: prov.queryFilter })
+    });
+    await monitor.tick();
+    await monitor.tick();
+    const executedAlerts = dispatcher.sent.filter(s => /Proposal executed/.test(s.payload));
+    assert.strictEqual(executedAlerts.length, 1);
+    await store.close();
+});
