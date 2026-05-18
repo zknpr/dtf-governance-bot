@@ -1,0 +1,10 @@
+[
+  {
+    "name": "Open Index DTF",
+    "chain": "ethereum",
+    "address": "0xedebefe7179c5fc74853ad30147beecc20860579",
+    "channel": "@OpenIndexAlerts",
+    "governanceUrl": "https://app.reserve.org/ethereum/index-dtf/0x323c03c48660fe31186fa82c289b0766d331ce21/governance",
+    "startBlock": 22000000
+  }
+]
