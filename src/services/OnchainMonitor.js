@@ -444,13 +444,28 @@ class OnchainMonitor {
                 await this._fireAlert(target, row, 'started', { stateName: 'Active' });
             }
 
-            // Terminal state: emit the named alert (or generic 'ended') and bail
-            // out so we don't ALSO emit a time-based ending alert below.
+            // Fire the named state alert for any state in STATE_ALERT_IDS
+            // (succeeded, queued, executed, defeated). These can fire whether or
+            // not the state is terminal — Succeeded and Queued explicitly are
+            // not terminal but still warrant an alert per constants.js.
+            const namedAlertId = STATE_ALERT_IDS[currentState];
+            if (namedAlertId) {
+                const stateName = PROPOSAL_STATES[currentState]
+                    ? PROPOSAL_STATES[currentState].name
+                    : 'Ended';
+                await this._fireAlert(target, row, namedAlertId, { stateName });
+            }
+
+            // For terminal states not in STATE_ALERT_IDS (Canceled, Expired),
+            // fire a generic 'ended' alert. Then return early — no more ending
+            // alerts after a terminal state.
             if (FINAL_STATES.has(currentState)) {
-                const named = STATE_ALERT_IDS[currentState];
-                const alertId = named || 'ended';
-                const stateName = PROPOSAL_STATES[currentState] ? PROPOSAL_STATES[currentState].name : 'Ended';
-                await this._fireAlert(target, row, alertId, { stateName });
+                if (!namedAlertId) {
+                    const stateName = PROPOSAL_STATES[currentState]
+                        ? PROPOSAL_STATES[currentState].name
+                        : 'Ended';
+                    await this._fireAlert(target, row, 'ended', { stateName });
+                }
                 return;
             }
         }

@@ -257,3 +257,58 @@ test('terminal state Executed fires "executed" alert exactly once', async () => 
     assert.strictEqual(executedAlerts.length, 1);
     await store.close();
 });
+
+test('state transition Active → Succeeded fires "succeeded" alert', async () => {
+    const store = await freshStore();
+    const dispatcher = fakeDispatcher();
+    await store.upsertOnchainProposal({
+        chain: 'ethereum', governor: '0xGov', proposal_id: '1',
+        description: 'd', proposer: '0xA', vote_start: 0, vote_end: 9999999999, last_known_state: 1
+    });
+    await store.markAlertSent('ethereum', '0xGov', '1', 'new');
+    await store.markAlertSent('ethereum', '0xGov', '1', 'started');
+
+    const provider = fakeProvider(100, []);
+    provider.state = async () => 4; // Succeeded
+
+    const monitor = new OnchainMonitor({
+        targets: [{ name: 'OI', chain: 'ethereum', address: '0xGov', channel: '@c' }],
+        providerManager: fakeProviderManager(provider),
+        store, dispatcher,
+        contractFactory: (addr, abi, prov) => ({ address: addr, state: prov.state, queryFilter: prov.queryFilter })
+    });
+    await monitor.tick();
+
+    const succeededAlerts = dispatcher.sent.filter(s => /Proposal succeeded/.test(s.payload));
+    assert.strictEqual(succeededAlerts.length, 1, 'should fire succeeded alert');
+    const row = await store.getOnchainProposal('ethereum', '0xGov', '1');
+    assert.strictEqual(row.last_known_state, 4);
+    await store.close();
+});
+
+test('state transition Succeeded → Queued fires "queued" alert', async () => {
+    const store = await freshStore();
+    const dispatcher = fakeDispatcher();
+    await store.upsertOnchainProposal({
+        chain: 'ethereum', governor: '0xGov', proposal_id: '1',
+        description: 'd', proposer: '0xA', vote_start: 0, vote_end: 0, last_known_state: 4
+    });
+    await store.markAlertSent('ethereum', '0xGov', '1', 'new');
+    await store.markAlertSent('ethereum', '0xGov', '1', 'started');
+    await store.markAlertSent('ethereum', '0xGov', '1', 'succeeded');
+
+    const provider = fakeProvider(100, []);
+    provider.state = async () => 5; // Queued
+
+    const monitor = new OnchainMonitor({
+        targets: [{ name: 'OI', chain: 'ethereum', address: '0xGov', channel: '@c' }],
+        providerManager: fakeProviderManager(provider),
+        store, dispatcher,
+        contractFactory: (addr, abi, prov) => ({ address: addr, state: prov.state, queryFilter: prov.queryFilter })
+    });
+    await monitor.tick();
+
+    const queuedAlerts = dispatcher.sent.filter(s => /Proposal queued/.test(s.payload));
+    assert.strictEqual(queuedAlerts.length, 1, 'should fire queued alert');
+    await store.close();
+});
