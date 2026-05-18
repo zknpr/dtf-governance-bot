@@ -14,7 +14,7 @@ class Metrics {
 
             // Alert metrics
             alertsSent: 0,
-            alertsFailed: 0,
+            alertFailures: 0,
             sniperAlertsSent: 0,
 
             // Vote metrics
@@ -51,6 +51,17 @@ class Metrics {
         } else {
             console.warn(`⚠️ Unknown metric: ${name}`);
         }
+    }
+
+    /**
+     * Public alias for inc(). The rest of the codebase (AlertDispatcher,
+     * OnchainMonitor, index.js) calls metrics.increment(name); keep both
+     * names available so callers don't silently TypeError.
+     * @param {string} name - Counter name
+     * @param {number} amount - Amount to increment (default: 1)
+     */
+    increment(name, amount = 1) {
+        return this.inc(name, amount);
     }
 
     /**
@@ -101,7 +112,7 @@ class Metrics {
             `<b>Uptime:</b> ${this.getUptime()}`,
             `<b>Cache Hit Rate:</b> ${this.getCacheHitRate()}`,
             ``,
-            `<b>Alerts:</b> ${c.alertsSent} sent, ${c.alertsFailed} failed`,
+            `<b>Alerts:</b> ${c.alertsSent} sent, ${c.alertFailures} failed`,
             `<b>Sniper Alerts:</b> ${c.sniperAlertsSent}`,
             `<b>Votes:</b> ${c.votesCast} cast, ${c.votesFailed} failed`,
             ``,

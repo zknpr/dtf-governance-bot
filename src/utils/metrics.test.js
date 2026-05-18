@@ -23,6 +23,23 @@ test('Metrics: inc', async (t) => {
     assert.ok(args[0].includes('Unknown metric'));
 });
 
+test('Metrics: increment alias delegates to inc', async (t) => {
+    // increment() is the public name used by AlertDispatcher/OnchainMonitor/index.js.
+    // Ensure it actually exists and updates the same counters as inc().
+    assert.strictEqual(typeof metrics.increment, 'function');
+
+    metrics.increment('alertFailures');
+    metrics.increment('alertFailures', 3);
+    assert.strictEqual(metrics.get('alertFailures'), 4);
+    assert.strictEqual(metrics.counters.alertFailures, 4);
+
+    // Unknown metric should warn through the same path as inc().
+    const warnMock = t.mock.method(console, 'warn', () => {});
+    metrics.increment('nonExistentCounter');
+    assert.strictEqual(warnMock.mock.callCount(), 1);
+    assert.ok(warnMock.mock.calls[0].arguments[0].includes('Unknown metric'));
+});
+
 test('Metrics: get', () => {
     metrics.inc('cacheMisses', 10);
     assert.strictEqual(metrics.get('cacheMisses'), 10);
@@ -64,7 +81,7 @@ test('Metrics: toTelegramString', async (t) => {
     metrics.reset();
 
     metrics.inc('alertsSent', 5);
-    metrics.inc('alertsFailed', 1);
+    metrics.inc('alertFailures', 1);
 
     // Move time forward 1 hour
     t.mock.method(Date, 'now', () => startTime + 3600000);
