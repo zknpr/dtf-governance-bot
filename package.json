@@ -1,0 +1,46 @@
+{
+  "name": "dtf-governance-bot",
+  "version": "0.1.0",
+  "description": "Open-source Telegram bot for on-chain DTF governance alerts (OpenZeppelin Governor / FolioGovernor) on Ethereum and Base.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
+    "monitor": "node src/monitor.js",
+    "test:unit": "node --test src/**/*.test.js tests/**/*.test.js",
+    "pm2:start": "pm2 start ecosystem.config.js",
+    "pm2:restart": "pm2 restart dtf-governance-bot",
+    "pm2:logs": "pm2 logs dtf-governance-bot"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "telegram",
+    "bot",
+    "dtf",
+    "reserve",
+    "governance",
+    "openzeppelin",
+    "governor",
+    "foliogovernor",
+    "ethereum",
+    "base"
+  ],
+  "author": "zknpr",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zknpr/dtf-governance-bot"
+  },
+  "dependencies": {
+    "dotenv": "^16.3.1",
+    "ethers": "^6.13.5",
+    "node-cron": "^3.0.3",
+    "sqlite3": "^5.1.7",
+    "telegraf": "^4.16.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
