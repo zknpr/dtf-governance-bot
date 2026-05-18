@@ -79,3 +79,19 @@ test('accepts missing governanceUrl and missing startBlock', () => {
     assert.strictEqual(t.governanceUrl, undefined);
     assert.strictEqual(t.startBlock, undefined);
 });
+
+test('rejects ICAP-format (non-hex) address', () => {
+    const bad = { ...validEntry, address: 'XE7338O073KYGTWWZN0F2WZ0R8PX5ZPPZS' };
+    assert.throws(() => validateTargets([bad]), /hex|address/i);
+});
+
+test('rejects ENS-style (non-hex) address', () => {
+    const bad = { ...validEntry, address: 'vitalik.eth' };
+    assert.throws(() => validateTargets([bad]), /hex|address/i);
+});
+
+test('positive path produces an EIP-55 checksummed address (locks in normalization)', () => {
+    const { getAddress } = require('ethers');
+    const [t] = validateTargets([validEntry]);
+    assert.strictEqual(t.address, getAddress(validEntry.address));
+});

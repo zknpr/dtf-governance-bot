@@ -1,5 +1,5 @@
 const fs = require('node:fs');
-const { getAddress, isAddress } = require('ethers');
+const { getAddress } = require('ethers');
 
 const SUPPORTED_CHAINS = new Set(['ethereum', 'base']);
 
@@ -31,8 +31,8 @@ function validateOne(t, idx) {
     if (!SUPPORTED_CHAINS.has(t.chain)) {
         throw new Error(`target[${idx}].chain: must be one of ethereum, base (got ${JSON.stringify(t.chain)})`);
     }
-    if (!isAddress(t.address)) {
-        throw new Error(`target[${idx}].address: not a valid Ethereum address (${t.address})`);
+    if (typeof t.address !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(t.address)) {
+        throw new Error(`target[${idx}].address: must be a 0x-prefixed 40-character hex string (got ${JSON.stringify(t.address)})`);
     }
     validateChannel(t.channel, idx);
     if (t.governanceUrl !== undefined) validateUrl(t.governanceUrl, `target[${idx}].governanceUrl`);
