@@ -42,5 +42,8 @@
   },
   "devDependencies": {
     "nodemon": "^3.0.2"
+  },
+  "overrides": {
+    "ws": "^8.18.3"
   }
 }
