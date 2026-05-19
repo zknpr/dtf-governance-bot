@@ -108,7 +108,7 @@ State lives in a slim SQLite database (`onchain_proposals` + `last_seen_blocks`)
 
 ## Attribution
 
-Extracted from the [SquidDAO / Leviathan governance bot](https://github.com/zknpr/squid_dao) (MIT-licensed) at the request of the Reserve community. Voting, wallet, AI summary, points-program, and Snapshot features were intentionally removed to produce a minimal, self-hostable on-chain alerting bot.
+Extracted from the [SquidDAO / Leviathan governance bot](https://t.me/SquidDAObot) at the request of the Reserve community. Voting, wallet, AI summary, points-program, and Snapshot features were intentionally removed to produce a minimal, self-hostable on-chain alerting bot.
 
 ## License
 
